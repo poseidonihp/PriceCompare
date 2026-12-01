@@ -22,6 +22,7 @@ ignoredSections = ('related', 'recommend', 'similar', 'recomend', 'relacionad', 
 hiddenStylePattern = re.compile(r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b', re.I)
 productType = 'Product'
 jsonLdMethod = 'json_ld'
+strikethroughPriceType = 'StrikethroughPrice'
 selectorMethod = 'selector'
 tdsMethod = 'tds'
 tdsScriptMarker = 'window.TDS'
@@ -32,7 +33,7 @@ tdsTimezoneSuffix = '-05:00'
 tdsDateOnlyLength = 10  # longitud de "AAAA-MM-DD"; más larga incluye hora
 mangoAvailableSizePrefix = 'product.sizeSelector.available.'
 mangoUnavailableSizePrefix = 'product.sizeSelector.unavailable.'
-mangoCurrentPriceSelector = '[itemtype$="/Offer"]:has([class*="SinglePrice-"][class*="__finalPrice"]) [itemprop="price"]'
+mangoCurrentPriceSelector = '[itemtype$="/Offer"]:has([class*="finalPrice"]) [itemprop="price"]'
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,9 @@ def _product_nodes(nodes: list[dict]) -> list[dict]:
 def _select_product(nodes: list[dict], soup: BeautifulSoup, page_url: str) -> dict | None:
     products = _product_nodes(nodes)
     matching = [product for product in products if _matches_url(product, page_url)]
+    if len(matching) > 1:
+        # VTEX duplica el Product agotado con un AggregateOffer en "0,00"
+        matching = [product for product in matching if _offer_candidates(product, nodes)]
     if len(matching) == 1:
         return matching[0]
     heading = soup.find('h1')
@@ -185,19 +189,37 @@ def _parse_schema_availability(value: object) -> bool | None:
     if not isinstance(value, str):
         return None
     label = value.lower().rstrip('/').rsplit('/', 1)[-1].replace(' ', '')
-    if label == 'instock':
+    if label in ('instock', 'instoreonly'):
         return True
     if label in ('outofstock', 'soldout', 'discontinued'):
         return False
     return None
 
 
+def _current_price_specification(offer: dict) -> dict:
+    """Devuelve la especificación de precio vigente, descartando precios tachados.
+
+    Args:
+        offer: Oferta JSON-LD.
+    Returns:
+        dict: Especificación única vigente, o vacío si falta o es ambigua.
+    """
+    specification = offer.get('priceSpecification')
+    if isinstance(specification, dict):
+        return specification
+    if not isinstance(specification, list):
+        return {}
+    current = [
+        entry for entry in specification
+        if isinstance(entry, dict) and not str(entry.get('priceType', '')).endswith(strikethroughPriceType)
+    ]
+    return current[0] if len(current) == 1 else {}
+
+
 def _offer_price(offer: dict) -> float | None:
     raw = offer.get('price', offer.get('lowPrice'))
     if raw is None:
-        specification = offer.get('priceSpecification')
-        if isinstance(specification, dict):
-            raw = specification.get('price')
+        raw = _current_price_specification(offer).get('price')
     return _normalize_price(raw) if isinstance(raw, str) else _positive_price(raw)
 
 
@@ -221,7 +243,8 @@ def _offer_candidates(product: dict, nodes: list[dict]) -> list[ExtractedOffer]:
         price = _offer_price(offer)
         if price is None:
             continue
-        currency = offer.get('priceCurrency', product.get('priceCurrency'))
+        currency = offer.get('priceCurrency') or _current_price_specification(offer).get('priceCurrency')
+        currency = currency or product.get('priceCurrency')
         currency = currency.strip().upper() if isinstance(currency, str) else None
         available = _parse_schema_availability(offer.get('availability', product.get('availability')))
         candidates.append(ExtractedOffer(price, available, currency, jsonLdMethod))

@@ -64,6 +64,25 @@ class ExtractionTests(unittest.TestCase):
         ]})
         self.assertEqual(extract_offer(html, page_url='https://example.test/product').price, 1500)
 
+    def test_duplicate_product_without_price_is_ignored(self) -> None:
+        page_url = 'https://example.test/product'
+        html = _schema_html([
+            {'@type': 'Product', '@id': page_url, 'offers': {'@type': 'AggregateOffer', 'lowPrice': '0,00'}},
+            {'@type': 'Product', '@id': page_url, 'offers': {
+                'price': 2299900, 'priceCurrency': 'COP', 'availability': 'http://schema.org/OutOfStock',
+            }},
+        ])
+        offer = extract_offer(html, page_url=page_url, expected_currency='COP')
+        self.assertEqual((offer.price, offer.available, offer.currency), (2299900, False, 'COP'))
+
+    def test_duplicate_products_with_different_prices_stay_ambiguous(self) -> None:
+        page_url = 'https://example.test/product'
+        html = _schema_html([
+            {'@type': 'Product', '@id': page_url, 'offers': {'price': 1500}},
+            {'@type': 'Product', '@id': page_url, 'offers': {'price': 50}},
+        ])
+        self.assertIsNone(extract_offer(html, page_url=page_url).price)
+
     def test_ambiguous_products_are_not_compared(self) -> None:
         html = _schema_html([
             {'@type': 'Product', 'offers': {'price': 1500}},
@@ -91,6 +110,20 @@ class ExtractionTests(unittest.TestCase):
         html = _schema_html({'@type': 'Product', 'offers': {'price': 900, 'availability': 'OutOfStock'}})
         offer = extract_offer(html)
         self.assertEqual((offer.price, offer.available), (900, False))
+
+    def test_price_specification_list_ignores_strikethrough_price(self) -> None:
+        strikethrough = {'price': '269990', 'priceCurrency': 'COP', 'priceType': 'https://schema.org/StrikethroughPrice'}
+        current = {'@type': 'UnitPriceSpecification', 'price': '189990', 'priceCurrency': 'COP'}
+        html = _schema_html({'@type': 'Product', 'offers': {
+            'availability': 'https://schema.org/InStoreOnly', 'priceSpecification': [current, strikethrough],
+        }})
+        offer = extract_offer(html, expected_currency='COP')
+        self.assertEqual((offer.price, offer.available, offer.currency, offer.method), (189990, True, 'COP', 'json_ld'))
+
+    def test_price_specification_list_with_two_current_prices_is_ambiguous(self) -> None:
+        specifications = [{'price': '189990'}, {'price': '169990'}]
+        html = _schema_html({'@type': 'Product', 'offers': {'priceSpecification': specifications}})
+        self.assertIsNone(extract_offer(html).price)
 
     def test_invalid_json_prices_are_rejected(self) -> None:
         for value in (0, -1, True, math.inf, math.nan, '0', '-100'):

@@ -43,6 +43,13 @@ class MangoExtractionTests(unittest.TestCase):
         offer = extract_offer(html, page_url=mangoProductUrl, expected_currency='COP')
         self.assertEqual((offer.price, offer.available, offer.currency, offer.method), (79920, True, 'COP', 'mango'))
 
+    def test_hashed_price_classes_select_current_price(self) -> None:
+        crossed = regularPriceMarkup.replace('SinglePrice-module__sample__crossed', 'y_asRG_crossed')
+        current = currentPriceMarkup.replace('SinglePrice-module__sample__finalPrice', 'y_asRG_finalPrice')
+        html = _mango_html(crossed + f'<div class="eu2dWq_finalPriceGroup">{current}</div>' + availableSizeMarkup)
+        offer = extract_offer(html, page_url=mangoProductUrl, expected_currency='COP')
+        self.assertEqual((offer.price, offer.available, offer.currency, offer.method), (79920, True, 'COP', 'mango'))
+
     def test_all_sizes_unavailable_override_enabled_add_button(self) -> None:
         html = _mango_html(currentPriceMarkup + unavailableSizeMarkup + '<button aria-disabled="false">Añadir</button>')
         offer = extract_offer(html, page_url=mangoProductUrl)
