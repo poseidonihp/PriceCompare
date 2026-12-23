@@ -28,6 +28,14 @@ availableSizeMarkup = '<button id="product.sizeSelector.available.19" aria-disab
 unavailableSizeMarkup = '<button id="product.sizeSelector.unavailable.20" aria-disabled="true">S No disponible ¡Lo quiero!</button>'
 
 
+def _labeled_size(label: str, state: str, code: str) -> str:
+    notice = '<span>No disponible ¡Lo quiero!</span>' if state == 'unavailable' else ''
+    return (
+        f'<button aria-disabled="false" id="product.sizeSelector.{state}.{code}">'
+        f'<div><span><span>{label}</span></span>{notice}</div></button>'
+    )
+
+
 def _mango_html(content: str) -> str:
     return (
         f'<link rel="canonical" href="{mangoProductUrl}">'
@@ -103,6 +111,25 @@ class MangoExtractionTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 html = _mango_html(regularPriceMarkup + currentPriceMarkup.replace('79920', raw) + availableSizeMarkup)
                 self.assertIsNone(extract_offer(html).price)
+
+    def test_configured_size_uses_only_its_own_stock(self) -> None:
+        for state, other_state, expected in (('unavailable', 'available', False), ('available', 'unavailable', True)):
+            with self.subTest(state=state):
+                sizes = _labeled_size('35', other_state, '35') + _labeled_size('36', state, '36')
+                offer = extract_offer(_mango_html(currentPriceMarkup + sizes), page_url=mangoProductUrl, variant='36')
+                self.assertEqual((offer.price, offer.available, offer.method), (79920, expected, 'mango'))
+
+    def test_configured_size_matches_label_instead_of_internal_code(self) -> None:
+        sizes = _labeled_size('XS', 'unavailable', '19') + _labeled_size('19', 'available', '20')
+        html = _mango_html(currentPriceMarkup + sizes)
+        self.assertIs(extract_offer(html, page_url=mangoProductUrl, variant=' xs ').available, False)
+        self.assertIs(extract_offer(html, page_url=mangoProductUrl, variant='19').available, True)
+
+    def test_missing_configured_size_does_not_supply_a_price(self) -> None:
+        for sizes in ('', _labeled_size('35', 'available', '35')):
+            with self.subTest(sizes=sizes):
+                offer = extract_offer(_mango_html(currentPriceMarkup + sizes), page_url=mangoProductUrl, variant='36')
+                self.assertEqual((offer.price, offer.available), (None, None))
 
     def test_custom_selector_preserves_mango_stock(self) -> None:
         html = _mango_html(currentPriceMarkup + availableSizeMarkup + '<span id="custom-price">69900</span>')

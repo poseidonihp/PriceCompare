@@ -34,6 +34,13 @@ tdsDateOnlyLength = 10  # longitud de "AAAA-MM-DD"; más larga incluye hora
 mangoAvailableSizePrefix = 'product.sizeSelector.available.'
 mangoUnavailableSizePrefix = 'product.sizeSelector.unavailable.'
 mangoCurrentPriceSelector = '[itemtype$="/Offer"]:has([class*="finalPrice"]) [itemprop="price"]'
+zaraHostname = 'www.zara.com'
+zaraMethod = 'zara'
+zaraPayloadPattern = re.compile(r'window\.zara\.viewPayload\s*=\s*(?=\{)')
+zaraColorParameter = 'v1'  # productId del color mostrado
+zaraAvailabilityStates = {
+    'in_stock': True, 'low_on_stock': True, 'out_of_stock': False, 'coming_soon': False, 'back_soon': False,
+}
 
 
 @dataclass(frozen=True)
@@ -478,19 +485,37 @@ def _fallback_offer(soup: BeautifulSoup, price: float, method: str, element: Tag
     return ExtractedOffer(price, available, _meta_currency(metadata_scope), method)
 
 
-def _mango_availability(scope: Tag) -> bool | None:
-    """Considera disponible el color mostrado cuando alguna talla permite comprar.
+def _mango_size_buttons(scope: Tag, variant: str | None) -> list[Tag]:
+    """Reúne los botones de talla, limitados a la configurada si existe.
 
     Args:
         scope: Contenedor del producto principal.
+        variant: Etiqueta de la talla, por ejemplo "36".
     Returns:
-        bool | None
+        list[Tag]
     """
     size_buttons = [
         button for button in scope.find_all('button')
         if str(button.get('id', '')).startswith((mangoAvailableSizePrefix, mangoUnavailableSizePrefix))
         and not _is_ignored(button)
     ]
+    if not variant:
+        return size_buttons
+    # El id usa códigos internos; la etiqueta es el primer texto del botón
+    return [
+        button for button in size_buttons
+        if _normalized_size(next(button.stripped_strings, None)) == _normalized_size(variant)
+    ]
+
+
+def _mango_availability(size_buttons: list[Tag]) -> bool | None:
+    """Considera disponible el producto cuando alguna de las tallas permite comprar.
+
+    Args:
+        size_buttons: Botones de las tallas consideradas.
+    Returns:
+        bool | None
+    """
     if not size_buttons:
         return None
     return any(
@@ -518,26 +543,30 @@ def _mango_price(scope: Tag) -> tuple[float | None, str | None]:
     return prices.pop(), _meta_currency(offer_scope if offer_scope is not None else scope)
 
 
-def _mango_offer(soup: BeautifulSoup, page_url: str, selector: str | None) -> ExtractedOffer | None:
+def _mango_offer(
+    soup: BeautifulSoup, page_url: str, selector: str | None, variant: str | None = None,
+) -> ExtractedOffer | None:
     """Relaciona el precio vigente con las tallas del color mostrado en Mango.
 
     Args:
         soup: Documento analizado.
         page_url: URL consultada.
         selector: Selector opcional de precio.
+        variant: Talla opcional; sin coincidencia no se usa otra talla.
     Returns:
         ExtractedOffer | None
     """
     if urlparse(page_url).hostname != 'shop.mango.com':
         return None
     scope = _page_scope(soup)
-    price, currency = _mango_price(scope)
+    size_buttons = _mango_size_buttons(scope, variant)
+    price, currency = _mango_price(scope) if size_buttons or not variant else (None, None)
     method = 'mango'
     if selector:
         selected_price = extract_from_selector(soup, selector)
         if selected_price is not None:
             price, method = selected_price, selectorMethod
-    return ExtractedOffer(price, _mango_availability(scope), currency, method)
+    return ExtractedOffer(price, _mango_availability(size_buttons), currency, method)
 
 
 def _tds_now() -> datetime:
@@ -560,6 +589,100 @@ def _decode_json_after(text: str, pattern: re.Pattern[str]) -> object:
         return json.JSONDecoder().raw_decode(text, match.end())[0]
     except (ValueError, RecursionError):
         return None
+
+
+def _nested_value(value: object, *keys: str) -> object:
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value
+
+
+def _dict_items(value: object) -> list[dict]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _zara_payload(soup: BeautifulSoup) -> dict | None:
+    for script in soup.find_all('script'):
+        payload = _decode_json_after(script.get_text(), zaraPayloadPattern)
+        if isinstance(payload, dict):
+            return payload
+    return None
+
+
+def _zara_color(payload: dict, page_url: str) -> dict | None:
+    """Elige el color indicado en la URL; sin indicarlo exige que sea único.
+
+    Args:
+        payload: Datos publicados por la página.
+        page_url: URL consultada.
+    Returns:
+        dict | None
+    """
+    colors = _dict_items(_nested_value(payload, 'product', 'detail', 'colors'))
+    requested = dict(parse_qsl(urlsplit(page_url).query)).get(zaraColorParameter)
+    if requested is None:
+        return colors[0] if len(colors) == 1 else None
+    return next((color for color in colors if str(color.get('productId')) == requested), None)
+
+
+def _zara_price(amount: object, exponent: object) -> float | None:
+    """Convierte el importe en unidades mínimas usando el exponente de su moneda.
+
+    Args:
+        amount: Importe entero, por ejemplo 13990000.
+        exponent: Exponente decimal, por ejemplo -2.
+    Returns:
+        float | None
+    """
+    try:
+        return _positive_price(float(f'{amount}e{exponent}'))
+    except ValueError:
+        return None
+
+
+def _zara_size_offers(color: dict | None, variant: str | None) -> list[ExtractedOffer]:
+    """Reúne las ofertas del color, limitadas a la talla configurada si existe.
+
+    Args:
+        color: Color elegido.
+        variant: Nombre de la talla, por ejemplo "13-14 años (164 cm)".
+    Returns:
+        list[ExtractedOffer]
+    """
+    currency = _nested_value(color, 'pricing', 'price', 'currency')
+    code, exponent = _nested_value(currency, 'code'), _nested_value(currency, 'exponent')
+    offers: list[ExtractedOffer] = []
+    for size in _dict_items(_nested_value(color, 'sizes')):
+        if variant and _normalized_size(size.get('name')) != _normalized_size(variant):
+            continue
+        price = _zara_price(size.get('price'), exponent)
+        if price is not None:
+            available = zaraAvailabilityStates.get(str(size.get('availability')))
+            offers.append(ExtractedOffer(price, available, code if isinstance(code, str) else None, zaraMethod))
+    return offers
+
+
+def _zara_offer(
+    soup: BeautifulSoup, page_url: str, selector: str | None, variant: str | None,
+) -> ExtractedOffer | None:
+    """Relaciona precio y stock con el color y la talla elegidos en Zara.
+
+    Args:
+        soup: Documento analizado.
+        page_url: URL consultada.
+        selector: Selector opcional de precio.
+        variant: Talla opcional; sin coincidencia no se usa otra talla.
+    Returns:
+        ExtractedOffer | None
+    """
+    if urlparse(page_url).hostname != zaraHostname:
+        return None
+    payload = _zara_payload(soup)
+    if payload is None:
+        return None
+    offer = _choose_offer(_zara_size_offers(_zara_color(payload, page_url), variant))
+    selected_price = extract_from_selector(soup, selector) if selector else None
+    return offer if selected_price is None else replace(offer, price=selected_price, method=selectorMethod)
 
 
 def _tds_data(soup: BeautifulSoup) -> tuple[list, dict] | None:
@@ -741,9 +864,12 @@ def extract_offer(
     validate_selector(selector)
     soup = BeautifulSoup(html, 'lxml')
     page_url = page_url or _canonical_url(soup)
-    mango = _mango_offer(soup, page_url, selector)
+    mango = _mango_offer(soup, page_url, selector, variant)
     if mango is not None:
         return mango
+    zara = _zara_offer(soup, page_url, selector, variant)
+    if zara is not None:
+        return zara
     return _apply_tds_discount(soup, _standard_offer(soup, selector, page_url, expected_currency, variant))
 
 
